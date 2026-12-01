@@ -29,15 +29,23 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <sys/un.h>
 #include <sys/socket.h>
 
-static struct {
+#define MAX_SERVERS 8
+
+struct server {
+    char *path; // NULL = default abstract socket
     int connfd;
     bool accepted;
-    bool capturing;
     bool no_modifiers;
     bool linear;
     bool map_host;
-    bool need_reinit;
     uint8_t device_uuid[16];
+};
+
+static struct {
+    struct server servers[MAX_SERVERS];
+    int num_servers;
+    bool capturing;
+    bool need_reinit;
 } data;
 
 static bool get_wine_exe(char *buf, size_t bufsize)
@@ -76,23 +84,22 @@ static bool get_exe(char *buf, size_t bufsize)
     return true;
 }
 
-static bool capture_try_connect()
+static bool server_try_connect(struct server *srv)
 {
-    const char sockname[] = "/com/obsproject/vkcapture";
-
     struct sockaddr_un addr;
-    addr.sun_family = PF_LOCAL;
-    addr.sun_path[0] = '\0'; // Abstract socket
-    memcpy(&addr.sun_path[1], sockname, sizeof(sockname) - 1);
+    const socklen_t addrlen = capture_socket_addr(srv->path, &addr);
+    if (!addrlen) {
+        return false;
+    }
 
     int sock = socket(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int ret = connect(sock, (const struct sockaddr *)&addr, sizeof(addr.sun_family) + sizeof(sockname));
+    int ret = connect(sock, (const struct sockaddr *)&addr, addrlen);
     if (ret == -1) {
         close(sock);
         return false;
     }
 
-    data.connfd = sock;
+    srv->connfd = sock;
 
     struct capture_client_data cd;
     cd.type = CAPTURE_CLIENT_DATA_TYPE;
@@ -106,7 +113,7 @@ static bool capture_try_connect()
     msg.msg_iov = &io;
     msg.msg_iovlen = 1;
 
-    const ssize_t sent = sendmsg(data.connfd, &msg, MSG_NOSIGNAL);
+    const ssize_t sent = sendmsg(srv->connfd, &msg, MSG_NOSIGNAL);
     if (sent < 0) {
         hlog("Socket sendmsg error %s", strerror(errno));
     }
@@ -117,36 +124,48 @@ static bool capture_try_connect()
 void capture_init()
 {
     memset(&data, 0, sizeof(data));
-    data.connfd = -1;
+
+    // OBS_VKCAPTURE_SOCKET_PATH: colon separated list of sockets to send to.
+    // "@name" is an abstract socket, anything else a filesystem path.
+    const char *env = getenv(CAPTURE_SOCKET_ENV);
+    char *list = (env && env[0]) ? strdup(env) : NULL;
+    for (char *save = NULL, *tok = list ? strtok_r(list, ":", &save) : NULL;
+         tok && data.num_servers < MAX_SERVERS; tok = strtok_r(NULL, ":", &save)) {
+        data.servers[data.num_servers].path = strdup(tok);
+        data.servers[data.num_servers].connfd = -1;
+        data.num_servers++;
+    }
+    free(list);
+    if (data.num_servers == 0) {
+        data.servers[0].connfd = -1;
+        data.num_servers = 1;
+    }
 }
 
-void capture_update_socket()
+static void server_update(struct server *srv)
 {
-    static int64_t last_check = 0;
-    const int64_t now = os_time_get_nano();
-    if (now - last_check < 1000000000) {
-        return;
-    }
-    last_check = now;
-
-    if (data.connfd < 0 && !capture_try_connect()) {
+    if (srv->connfd < 0 && !server_try_connect(srv)) {
         return;
     }
 
     struct capture_control_data control;
-    ssize_t n = recv(data.connfd, &control, sizeof(control), 0);
+    ssize_t n = recv(srv->connfd, &control, sizeof(control), 0);
     if (n == sizeof(control)) {
-        const bool old_no_modifiers = data.no_modifiers;
-        const bool old_linear = data.linear;
-        const bool old_map_host = data.map_host;
-        data.accepted = control.capturing == 1;
-        data.no_modifiers = control.no_modifiers == 1;
-        data.linear = control.linear == 1;
-        data.map_host = control.map_host == 1;
-        memcpy(data.device_uuid, control.device_uuid, 16);
-        if (data.capturing && (old_no_modifiers != data.no_modifiers
-            || old_linear != data.linear
-            || old_map_host != data.map_host)) {
+        const bool old_accepted = srv->accepted;
+        const bool old_no_modifiers = srv->no_modifiers;
+        const bool old_linear = srv->linear;
+        const bool old_map_host = srv->map_host;
+        srv->accepted = control.capturing == 1;
+        srv->no_modifiers = control.no_modifiers == 1;
+        srv->linear = control.linear == 1;
+        srv->map_host = control.map_host == 1;
+        memcpy(srv->device_uuid, control.device_uuid, 16);
+        // A server that starts accepting while we already capture has not
+        // received the texture yet, so everything is initialized again.
+        if (data.capturing && ((srv->accepted && !old_accepted)
+            || old_no_modifiers != srv->no_modifiers
+            || old_linear != srv->linear
+            || old_map_host != srv->map_host)) {
             data.need_reinit = true;
         }
     }
@@ -159,10 +178,34 @@ void capture_update_socket()
         }
     }
     if (n <= 0) {
-        close(data.connfd);
-        data.connfd = -1;
-        data.accepted = false;
+        close(srv->connfd);
+        srv->connfd = -1;
+        srv->accepted = false;
     }
+}
+
+void capture_update_socket()
+{
+    static int64_t last_check = 0;
+    const int64_t now = os_time_get_nano();
+    if (now - last_check < 1000000000) {
+        return;
+    }
+    last_check = now;
+
+    for (int i = 0; i < data.num_servers; i++) {
+        server_update(&data.servers[i]);
+    }
+}
+
+static bool any_accepted()
+{
+    for (int i = 0; i < data.num_servers; i++) {
+        if (data.servers[i].connfd >= 0 && data.servers[i].accepted) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void capture_init_shtex(
@@ -183,27 +226,34 @@ void capture_init_shtex(
     td.flip = flip;
     td.color_space = color_space;
 
-    struct msghdr msg = {0};
+    for (int i = 0; i < data.num_servers; i++) {
+        const struct server *srv = &data.servers[i];
+        if (srv->connfd < 0 || !srv->accepted) {
+            continue;
+        }
 
-    struct iovec io = {
-        .iov_base = &td,
-        .iov_len = CAPTURE_TEXTURE_DATA_SIZE,
-    };
-    msg.msg_iov = &io;
-    msg.msg_iovlen = 1;
+        struct msghdr msg = {0};
 
-    char cmsg_buf[CMSG_SPACE(sizeof(int) * 4)];
-    msg.msg_control = cmsg_buf;
-    msg.msg_controllen = CMSG_SPACE(sizeof(int) * nfd);
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * nfd);
-    memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * nfd);
+        struct iovec io = {
+            .iov_base = &td,
+            .iov_len = CAPTURE_TEXTURE_DATA_SIZE,
+        };
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
 
-    const ssize_t sent = sendmsg(data.connfd, &msg, MSG_NOSIGNAL);
-    if (sent < 0) {
-        hlog("Socket sendmsg error %s", strerror(errno));
+        char cmsg_buf[CMSG_SPACE(sizeof(int) * 4)];
+        msg.msg_control = cmsg_buf;
+        msg.msg_controllen = CMSG_SPACE(sizeof(int) * nfd);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int) * nfd);
+        memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * nfd);
+
+        const ssize_t sent = sendmsg(srv->connfd, &msg, MSG_NOSIGNAL);
+        if (sent < 0) {
+            hlog("Socket sendmsg error %s", strerror(errno));
+        }
     }
 
     data.capturing = true;
@@ -217,12 +267,12 @@ void capture_stop()
 
 bool capture_should_stop()
 {
-    return data.capturing && (data.connfd < 0 || !data.accepted || data.need_reinit);
+    return data.capturing && (!any_accepted() || data.need_reinit);
 }
 
 bool capture_should_init()
 {
-    return !data.capturing && data.connfd >= 0 && data.accepted;
+    return !data.capturing && any_accepted();
 }
 
 bool capture_ready()
@@ -230,22 +280,37 @@ bool capture_ready()
     return data.capturing;
 }
 
+// The buffer is shared by all servers, so a flag wanted by one of them applies to all.
+#define ANY_ACCEPTED(field) \
+    for (int i = 0; i < data.num_servers; i++) { \
+        if (data.servers[i].connfd >= 0 && data.servers[i].accepted && data.servers[i].field) { \
+            return true; \
+        } \
+    } \
+    return false;
+
 bool capture_allocate_no_modifiers()
 {
-    return data.no_modifiers;
+    ANY_ACCEPTED(no_modifiers)
 }
 
 bool capture_allocate_linear()
 {
-    return data.linear;
+    ANY_ACCEPTED(linear)
 }
 
 bool capture_allocate_map_host()
 {
-    return data.map_host;
+    ANY_ACCEPTED(map_host)
 }
 
 bool capture_compare_device_uuid(uint8_t uuid[16])
 {
-    return memcmp(data.device_uuid, uuid, 16) == 0;
+    for (int i = 0; i < data.num_servers; i++) {
+        const struct server *srv = &data.servers[i];
+        if (srv->connfd >= 0 && srv->accepted && memcmp(srv->device_uuid, uuid, 16) != 0) {
+            return false;
+        }
+    }
+    return any_accepted();
 }

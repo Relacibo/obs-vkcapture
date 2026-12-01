@@ -18,9 +18,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #ifndef DRM_FORMAT_XRGB8888
 #define fourcc_code(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | \
@@ -88,6 +92,33 @@ struct capture_control_data {
 #define CAPTURE_CONTROL_DATA_TYPE 10
 #define CAPTURE_CONTROL_DATA_SIZE 32
 static_assert(sizeof(struct capture_control_data) == CAPTURE_CONTROL_DATA_SIZE, "size mismatch");
+
+#define CAPTURE_SOCKET_NAME "/com/obsproject/vkcapture"
+#define CAPTURE_SOCKET_ENV "OBS_VKCAPTURE_SOCKET_PATH"
+
+// Fills addr for a socket given by CAPTURE_SOCKET_ENV syntax: NULL is the default
+// abstract socket, "@name" an abstract socket, anything else a filesystem path.
+// Returns the address length, or 0 if the name does not fit.
+static inline socklen_t capture_socket_addr(const char *name, struct sockaddr_un *addr)
+{
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    if (!name) {
+        memcpy(&addr->sun_path[1], CAPTURE_SOCKET_NAME, sizeof(CAPTURE_SOCKET_NAME) - 1);
+        return offsetof(struct sockaddr_un, sun_path) + sizeof(CAPTURE_SOCKET_NAME);
+    }
+    const bool abstract = name[0] == '@';
+    const size_t len = strlen(name + (abstract ? 1 : 0));
+    if (len == 0 || len >= sizeof(addr->sun_path) - 1) {
+        return 0;
+    }
+    if (abstract) {
+        memcpy(&addr->sun_path[1], name + 1, len);
+        return offsetof(struct sockaddr_un, sun_path) + 1 + len;
+    }
+    memcpy(addr->sun_path, name, len);
+    return offsetof(struct sockaddr_un, sun_path) + len + 1;
+}
 
 void capture_init();
 void capture_update_socket();

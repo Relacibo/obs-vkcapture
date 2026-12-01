@@ -40,6 +40,17 @@ For capturing games outside Flatpak runtime, you need native build regardless of
 
 To change the game name that is displayed in OBS Source properties, set `OBS_VKCAPTURE_NAME=custom_name_here`.
 
+### Custom sockets
+
+By default the game connects to the abstract socket `@/com/obsproject/vkcapture`, which only one OBS instance can own.
+Set `OBS_VKCAPTURE_SOCKET_PATH` to change that:
+
+- For OBS (server) it is a single path: `OBS_VKCAPTURE_SOCKET_PATH=/tmp/vkcapture1.sock obs`.
+- For the game (client) it is a colon-separated list, the game then sends its frames to all of them:
+  `OBS_VKCAPTURE_SOCKET_PATH=/tmp/vkcapture1.sock:/tmp/vkcapture2.sock obs-gamecapture %command%`.
+
+A path starting with `@` is an abstract socket, anything else a filesystem path. At most 8 sockets are used.
+
 ## Troubleshooting
 
 **NVIDIA**
